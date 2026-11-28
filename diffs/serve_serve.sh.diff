@@ -1,0 +1,28 @@
+--- a/recipe/serve/serve.sh
++++ b/recipe/serve/serve.sh
+@@ -63,6 +63,7 @@
+ CG_REPLAY=${CG_REPLAY:-false}               # true = vLLM's decoder-replay CUDA graphs (upstream default; measured at parity here)
+ SPEC=${SPEC:-dspark}                        # none = no speculative decoding
+ SPEC_K=${SPEC_K:-5}                         # DSpark draft length; CAPTURE_SIZES must reach MAX_NUM_SEQS x (1 + SPEC_K)
++SPEC_SCHEDULE=${SPEC_SCHEDULE:-}            # optional per-batch-size draft count, JSON [[from,to,k],...] (vLLM num_speculative_tokens_per_batch_size; SPEC_K = max)
+ DS41_DRAFTER=${DS41_DRAFTER:-released}      # released = the pack's DSpark head; code = drafter-code-k7/ (see the header)
+ DRAFTER_DIR=${DRAFTER_DIR:-$PACK/drafter-code-k7}
+ KV_OFFLOAD_GB=${KV_OFFLOAD_GB:-0}           # >0: vLLM's CPU KV offload tier of this many GB (native backend; the 8x profile: 150)
+@@ -248,7 +249,7 @@
+ [[ -n ${NO_CUSTOM_AR:-} ]] && extra+=(--disable-custom-all-reduce)
+ [[ -n ${LINEAR_BACKEND:-} ]] && extra+=(--linear-backend "$LINEAR_BACKEND")
+ [[ $THINKING == off ]] && extra+=(--default-chat-template-kwargs '{"thinking":false,"reasoning_effort":"low"}')
+-[[ $SPEC == dspark ]] && extra+=(--speculative-config '{"method":"dspark",'"${DRAFT_MODEL:+\"model\":\"$DRAFT_MODEL\",}"'"num_speculative_tokens":'"$SPEC_K"',"draft_sample_method":"probabilistic"}')
++[[ $SPEC == dspark ]] && extra+=(--speculative-config '{"method":"dspark",'"${DRAFT_MODEL:+\"model\":\"$DRAFT_MODEL\",}"'"num_speculative_tokens":'"$SPEC_K"','"${SPEC_SCHEDULE:+\"num_speculative_tokens_per_batch_size\":$SPEC_SCHEDULE,}"'"draft_sample_method":"probabilistic"}')
+ [[ $KV_OFFLOAD_GB != 0 ]] && extra+=(--kv-offloading-size "$KV_OFFLOAD_GB" --kv-offloading-backend native)
+ # pass-through into the container: EXL3_*/VLLM_EXL3_*, DS41_*, VLLM_DS41_*, XMOE_*, NCCL_PROTO/ALGO, DENSE_HYBRID_M
+ PASS_ENV=$(env | grep -E "^(VLLM_EXL3_[A-Z0-9_]+|EXL3_[A-Z0-9_]+|DS41_[A-Z0-9_]+|VLLM_DS41_[A-Z0-9_]+|XMOE_[A-Z_]+|NCCL_PROTO|NCCL_ALGO|DENSE_HYBRID_M)=" | sed "s/^/-e /" | tr "\n" " ")
+@@ -263,7 +264,7 @@
+ 
+ cleanup() { [ -n "${WPID:-}" ] && kill $WPID 2>/dev/null; docker rm -f "$NAME" >/dev/null 2>&1; }
+ trap 'cleanup; exit 130' INT TERM
+-echo "[serve] profile $PROFILE${REPLICA:+ replica $REPLICA}, GPUs ${DOCKER_GPUS:-all}, TP ${TP:-2}, DSpark $([[ $SPEC == dspark ]] && echo "k=$SPEC_K head $DS41_DRAFTER" || echo off)"
++echo "[serve] profile $PROFILE${REPLICA:+ replica $REPLICA}, GPUs ${DOCKER_GPUS:-all}, TP ${TP:-2}, DSpark $([[ $SPEC == dspark ]] && echo "k=$SPEC_K${SPEC_SCHEDULE:+ schedule $SPEC_SCHEDULE} head $DS41_DRAFTER" || echo off)"
+ echo "[serve] pack $PACK, image $IMAGE, plan $PLAN, host cache $EXL3_HOST_CACHE, CPU host experts $([[ $CPU_EXPERTS == 1 ]] && echo "on (prefill $CPU_EXPERTS_PREFILL)" || echo off), 8-bit prefill all-reduce $([[ $DS41_FP8AR == 1 ]] && echo on || echo off), decode-once kernel $([[ $EXL3_DO == 1 ]] && echo $DO_MOD || echo off), MoE kernel ${XMOE_EXT:-stock}"
+ if [[ $WARMUP == 1 ]]; then
+   ( t0=$(date +%s); until curl -sf -o /dev/null -H "Authorization: Bearer $API_KEY" "http://127.0.0.1:$PORT/v1/models"; do sleep 5; [ $(( $(date +%s)-t0 )) -gt 3600 ] && exit 0; done

@@ -1,0 +1,60 @@
+--- a/recipe/patches/vllm-exl3/exl3_cpu_speedups3.py
++++ b/recipe/patches/vllm-exl3/exl3_cpu_speedups3.py
+@@ -763,6 +763,24 @@
+     layer._exl3_pinned_expert_map = pinned
+     layer._exl3_raw_expert_map_id = raw_id
+     return pinned
++
++
++_DS41_PAD_DEAD = os.environ.get("DS41_PAD_DEAD", "0") == "1"
++
++
++def _ds41_n216_dead(tokens, dev):
++    """2026-11-28: the n216 dead-row flags (sitecustomize._N216) while target graphs are captured with the gated prep,
++    as a bool [tokens] tensor; None otherwise (eager prefill, drafter graphs, n216 off). Used for calls the fused prep does
++    not take (more than 64 tokens), so graph-padding rows never reach the expert kernels or the CPU pool."""
++    import sys as _sys_ds41
++    sc = _sys_ds41.modules.get("sitecustomize")
++    st = getattr(sc, "_N216", None) if sc is not None else None
++    if not st or not st.get("on") or st.get("dead") is None:
++        return None
++    dn = st["dead"]
++    if tokens > dn.numel() or dn.device != dev:
++        return None
++    return dn[:tokens] != 0
+ 
+ 
+ def map_topk_to_local(
+@@ -1481,6 +1499,10 @@
+             ids = ids.long()
+         local = map_topk_to_local(ids, n_exp, expert_map)
+         topk = int(ids.shape[-1])
++        if _DS41_PAD_DEAD:   # 2026-11-28: n216 dead rows (graph padding, skipped drafts) -> sentinel on this path too
++            _dn = _ds41_n216_dead(tokens, x2d.device)
++            if _dn is not None:
++                local = torch.where(_dn.repeat_interleave(topk), local.new_full((), n_exp), local)
+         lean = _EXL3_LEAN_PREP and 0 < tokens <= min(_DO_MIN - 1, FAT_EXPERT_THRESHOLD) and tokens * topk <= _LEAN_MAX_ROWS
+         ones_c = _lean_const("ones", x2d.device) if lean else None
+         tok_c = _lean_const("tok", x2d.device, topk) if lean else None
+@@ -2245,7 +2267,7 @@
+                              hilo_max_m=_cpu_env_int("EXL3_CPU_EXPERTS_HILO_MAX_M", 2), g1=_cpu_env_int("EXL3_CPU_EXPERTS_G1", 1),
+                              g3=_cpu_env_int("EXL3_CPU_EXPERTS_G3", 0), kch_kb=_cpu_env_int("EXL3_CPU_EXPERTS_KCH_KB", 24),
+                              barrier=_cpu_env_int("EXL3_CPU_EXPERTS_BARRIER", 2))
+-        nbytes = int(self.L.cert_mbox_bytes(H, self.max_T))
++        cfg.reserved[2] = max(0, _cpu_env_int("EXL3_CPU_EXPERTS_ROWCOST", 0)); cfg.reserved[3] = 1 if _cpu_env_int("EXL3_CPU_EXPERTS_RES16", 0) == 1 else 0; nbytes = int(self.L.cert_mbox_bytes(H, self.max_T))  # 2026-11-28: >0 = cost-weighted phase-1 split (needs the patched cpuexp runtime; older builds ignore it)
+         dptr = ctypes.c_uint64(0)
+         host = self.G.cpg_mbox_alloc(nbytes, ctypes.byref(dptr))
+         if not host:
+@@ -2267,10 +2289,10 @@
+         import atexit
+         atexit.register(self.close)
+         logger.info("EXL3 CPU host experts (integrate3): rank %d pool of %d threads on cpus %d..%d, prec %d, sched %d (g1 %d, g3 %d, "
+-                    "pf %d, barrier %d), GPU wait %s, <= %d tokens, %d reserved SMs, mailbox %.1f MiB, prof every %d jobs",
++                    "pf %d, barrier %d), GPU wait %s, <= %d tokens, %d reserved SMs, mailbox %.1f MiB, prof every %d jobs, rowcost %d, fp16 results %d",
+                     tp_rank, len(cpus), cpus[0], cpus[-1], cfg.prec, cfg.sched, cfg.g1, cfg.g3, cfg.pf_lines, cfg.barrier,
+                     f"spin x {self.wait_ctas or 8} CTAs" if self.wait_mode else "memop", self.max_T, _CPU_RESERVE_SMS, nbytes / 2**20,
+-                    cfg.prof_every)
++                    cfg.prof_every, int(cfg.reserved[2]), int(cfg.reserved[3]))
+         self.pf = None
+         if _CPU_PF:
+             try:

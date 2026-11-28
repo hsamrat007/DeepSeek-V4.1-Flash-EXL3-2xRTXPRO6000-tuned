@@ -1,0 +1,81 @@
+--- a/recipe/patches/vllm/dspark/n216_hooks.py
++++ b/recipe/patches/vllm/dspark/n216_hooks.py
+@@ -55,9 +55,37 @@
+ ALPHA["SH"] = ALPHA["B"]
+ for _a in CYCLE:
+     assert _a in ARMS, f"n216: unknown arm {_a}"
++
++
++_ALPHA_LIVE = {"path": os.environ.get("DS41_N216_ALPHA_FILE", ""), "n": 0, "mtime": None, "base": dict(ALPHA["B"])}
++
++
++def _alpha_poll():
++    """2026-11-28: DS41_N216_ALPHA_FILE ("n:alpha,..."; "reset" = the env value) re-read every 200 steps when its mtime changes."""
++    L = _ALPHA_LIVE
++    L["n"] += 1
++    if not L["path"] or L["n"] % 200 != 1:
++        return
++    try:
++        m = os.stat(L["path"]).st_mtime
++    except OSError:
++        return
++    if m == L["mtime"]:
++        return
++    L["mtime"] = m
++    try:
++        txt = open(L["path"]).read().strip()
++        tab = dict(L["base"]) if (not txt or txt == "reset") else _parse_alpha(txt)
++        ALPHA["B"] = tab
++        ALPHA["SH"] = tab
++        _log(f"live alpha B <- {tab}")
++    except Exception as e:
++        _log(f"live alpha file ignored: {e!r}")
+ 
+ 
+ def alpha_for(arm, n):
++    if arm == "B":
++        _alpha_poll()
+     tab = ALPHA.get(arm)
+     if not tab:
+         return 0.0
+@@ -263,6 +291,23 @@
+             and int(ib.logits_indices.shape[0]) <= MAXROWS and int(desc.num_tokens) <= MAXROWS)
+ 
+ 
++# 2026-11-28, DS41_PAD_DEAD=1: the graph-padding rows of a target FULL-graph replay (rows num_tokens .. desc.num_tokens,
++# no request owns them) carry stale input ids and hidden states. Unmasked they route to essentially random experts; about a
++# third of those are host-RAM experts outside the VRAM cache, so they land on the CPU pool and the GPU waits for them (9
++# requests padded to a 12-request graph decoded slower than 12 real requests). Marking them dead sends their routes to the
++# sentinel expert in the gated prep, exactly like the n216 dead draft rows. No real row is touched: outputs are unchanged.
++PAD_DEAD = os.environ.get("DS41_PAD_DEAD", "0") == "1"
++
++
++def _pad_dead(ib, desc):
++    if not PAD_DEAD or not ST.enabled or ib is None or ST.dead is None:
++        return
++    T = int(desc.num_tokens); n = int(getattr(ib, "num_tokens", T))
++    if 0 < n < T <= MAXROWS:
++        ST.dead[n:T].fill_(1)
++        ST.dirty = True
++
++
+ def _flush_block(blk):
+     """Probe: one counter read per block (a host sync on the first step of a block, which is never timed)."""
+     snap = ST.ctr.to("cpu").tolist()
+@@ -449,6 +494,8 @@
+         ib, ST.ib = ST.ib, None
+         if not _maskable(getattr(ST, "runner_ok", False), ib, desc):
+             _zero_mask()
++            if getattr(ST, "runner_ok", False):
++                _pad_dead(ib, desc)
+             return prev_tgt(self, desc)
+         n = int(ib.num_reqs)
+         T = int(desc.num_tokens)
+@@ -463,6 +510,7 @@
+                 ST.inv = _launch_mask(ib, T, a, 0, ST.cell("B", n)); ST.inv_used = False
+             else:
+                 _zero_mask()
++            _pad_dead(ib, desc)                            # after the mask kernel, which rewrites dead[0:T]
+             return prev_tgt(self, desc)
+         # ---- probe
+         ST.k += 1

@@ -1,0 +1,50 @@
+--- short-context sweep:
+SWEEP OK (11/11)
+--- tool calls:
+TOOLCALL TEST OK
+--- image input:
+code word + shapes OK     0.6s prompt_tokens=441 | 'The code word written in the image is **ORCHID-73**.\n\nBelow the text, there are two shapes:\n*   A **red circle** on the '
+solid red          OK     0.3s prompt_tokens=199 | '"Red"'
+same image again   OK     0.3s prompt_tokens=432 | 'The code word written in the image is **ORCHID-73**.'
+two images         OK     0.4s prompt_tokens=387 | 'The first image is **blue** (specifically a deep royal blue), and the second image is **green**.'
+IMAGE OK
+--- fixed-prompt bench (2K/46K decode at 1 stream, 46K at 4 streams, fresh prefill):
+  [17:27:32] other client connections on :8000: 0
+decode 1 stream: 2K 200.0 | 46K median 222.5 tok/s (188.4 211.6 197.8 231.2 233.4 181.9 219.1 234.6 226.0 211.2) | decode 4 streams 46K median 456.4 agg (448.7 456.4 477.6) | fresh prefill 1673:4002 39962:14207 40266:14815 tok/s
+--- bench-sbs 2000 tokens, 1 streams:
+  [17:28:26] other client connections on :8000: 0
+deepseek-v4.1-flash ctx=2000 conc=1: prompt_tok=2264 | prefill     6685 tok/s agg (   6685/stream, TTFT   0.3s) | decode  148.0 tok/s agg (148.0/stream)
+--- bench-sbs 2000 tokens, 4 streams:
+  [17:28:30] other client connections on :8000: 0
+deepseek-v4.1-flash ctx=2000 conc=4: prompt_tok=2245 | prefill    14535 tok/s agg (   3634/stream, TTFT   0.8s) | decode  409.7 tok/s agg (102.4/stream)
+--- bench-sbs 46000 tokens, 1 streams:
+  [17:28:37] other client connections on :8000: 0
+deepseek-v4.1-flash ctx=46000 conc=1: prompt_tok=50346 | prefill    16893 tok/s agg (  16893/stream, TTFT   3.0s) | decode  160.6 tok/s agg (160.6/stream)
+--- bench-sbs 46000 tokens, 1 streams:
+  [17:28:43] other client connections on :8000: 0
+deepseek-v4.1-flash ctx=46000 conc=1: prompt_tok=50236 | prefill    16990 tok/s agg (  16990/stream, TTFT   3.0s) | decode  168.5 tok/s agg (168.5/stream)
+--- bench-sbs 46000 tokens, 4 streams:
+  [17:28:49] other client connections on :8000: 0
+deepseek-v4.1-flash ctx=46000 conc=4: prompt_tok=50291 | prefill    31993 tok/s agg (   7998/stream, TTFT  11.2s) | decode  391.3 tok/s agg ( 97.8/stream)
+--- hit turns (34K cached + 6K new + 300 out):
+  [17:29:06] other client connections on :8000: 0
+hit c=1: base 34000 + new 6000, dec 300: TTFT median 0.66s (max 0.71) | decode/stream 284.8 tok/s | agg decode 285.6 tok/s | step 15.9 ms @ 4.70 tok/step  (n=6)
+hit c=4: base 34000 + new 6000, dec 300: TTFT median 1.74s (max 2.11) | decode/stream 134.6 tok/s | agg decode 505.8 tok/s | step 29.6 ms @ 3.72 tok/step  (n=24)
+--- fan-out (20 agents x 3 turns):
+  [17:30:46] other client connections on :8000: 0
+  WALL    57.4s | completed 60/60 | errors 0
+  PREFIX CACHE this run: 74.1%  (1,946,112 hits / 2,626,752 queries)
+--- GSM8K-200 + HumanEval:
+  [17:31:44] other client connections on :8000: 0
+deepseek-v4.1-flash GSM8K first 200: 196/200 = 98.0%  (truncated 1, errors 0, 92s)
+deepseek-v4.1-flash HumanEval 164: 159/164 = 97.0%  (truncated 0, errors 0, 60s)
+--- needle, 6300 repeats:
+  [17:34:16] other client connections on :8000: 0
+prompt_tokens=100,834 | 5.6s (~17,850 tok/s prefill) | found=True | 'PELICAN-42'
+--- needle, 15600 repeats:
+  [17:34:22] other client connections on :8000: 0
+prompt_tokens=249,634 | 11.8s (~21,087 tok/s prefill) | found=True | 'PELICAN-42'
+--- needle, 28000 repeats:
+  [17:34:34] other client connections on :8000: 0
+prompt_tokens=448,034 | 20.7s (~21,593 tok/s prefill) | found=True | 'PELICAN-42'
+SUITE_DONE

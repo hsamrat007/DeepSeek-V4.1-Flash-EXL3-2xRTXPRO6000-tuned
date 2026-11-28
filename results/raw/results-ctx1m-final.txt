@@ -1,0 +1,5 @@
+corpus 3.66 M chars, 3.07 chars/token (tokenize ok)
+lengths=[1000000] concs=[1] max_tokens=256
+    ctx conc prompt_tok  ttft_s prefill_tok/s  dec_agg  dec_per wall_tok/s  peakMiB err
+1000000    1     999087   78.13         12788    142.9    142.9      100.8    96837   0
+DONE

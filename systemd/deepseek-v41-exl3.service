@@ -1,0 +1,17 @@
+# Example unit: serve.sh runs the container in the foreground, systemd restarts nothing by itself (a failed boot stays failed;
+# tools/boot_or_revert.sh can fall back to a known-good env file). Edit User, the env file path and the pack path.
+[Unit]
+Description=DeepSeek V4.1 Flash EXL3 (vLLM, 2x RTX PRO 6000)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+User=CHANGE_ME
+SupplementaryGroups=docker
+EnvironmentFile=/etc/dsv41/service.env
+ExecStart=/bin/bash /srv/dsv41/models/DeepSeek-V4.1-Flash-1017-EXL3-3bpw/recipe/serve/serve.sh
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

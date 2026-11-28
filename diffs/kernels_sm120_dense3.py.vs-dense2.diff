@@ -1,0 +1,117 @@
+--- a/recipe/kernels/sm120_dense2.py
++++ b/recipe/kernels/sm120_dense3.py
+@@ -257,3 +257,114 @@
+         blk = (q[r:r + 8192].float().view(-1, K // 32, 32) * torch.exp2(s[r:r + 8192].float() - 127)[:, :, None]).view(-1, K)
+         err = max(err, (blk - wb[r:r + 8192].float()).abs().max().item())
+     return q, s, err
++
++
++# ---- 2026-11-28: sm120_dense3 = sm120_dense2 + a one-pass decode GEMV with the split-K reduce fused in (all rows in one
++# program, BM = 16/32/64/128; the last program of each N tile sums the partials in split order and re-arms its counter).
++# Used only for the (N, K, row block) entries of DS41_DENSE3_TABLE, where it measured >= 3% faster than this module's GEMV
++# (dense3_tune.py, weights from DRAM, CUDA graph replays: 4-13% at 6-16 rows, up to 1.5x at 128 rows on the big shapes);
++# every other call keeps the sm120_dense2 path unchanged. Same W8A16 math; outputs differ only in fp32 summation order.
++@triton.jit
++def _gemvx_kernel(x_ptr, w_ptr, s_ptr, o_ptr, p_ptr, c_ptr, b_ptr, M, N, K, KS, S, sxm, swn, ssn,
++                  BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SPLIT: tl.constexpr, HAS_BIAS: tl.constexpr):
++    pid_n = tl.program_id(0)
++    pid_s = tl.program_id(1)
++    rm = tl.arange(0, BM)
++    rn = pid_n * BN + tl.arange(0, BN)
++    rk = tl.arange(0, BK)
++    rg = tl.arange(0, BK // 32)
++    acc = tl.zeros((BM, BN), dtype=tl.float32)
++    k0 = pid_s * KS
++    for kk in range(0, KS, BK):
++        kb = k0 + kk
++        k = kb + rk
++        wq = tl.load(w_ptr + rn[:, None] * swn + k[None, :], mask=(rn[:, None] < N) & (k[None, :] < K), other=0.0)
++        sc = tl.load(s_ptr + rn[:, None] * ssn + (kb // 32 + rg)[None, :],
++                     mask=(rn[:, None] < N) & ((kb + rg * 32)[None, :] < K), other=127)
++        f = tl.exp2(sc.to(tl.float32) - 127.0)
++        wt = tl.trans(tl.reshape(tl.reshape(wq.to(tl.float32), (BN, BK // 32, 32)) * f[:, :, None], (BN, BK)).to(tl.bfloat16))
++        xa = tl.load(x_ptr + rm[:, None] * sxm + k[None, :], mask=(rm[:, None] < M) & (k[None, :] < K), other=0.0)
++        acc += tl.dot(xa, wt)
++    om = (rm[:, None] < M) & (rn[None, :] < N)
++    off = rm[:, None] * N + rn[None, :]
++    if SPLIT:
++        MN = M * N
++        tl.store(p_ptr + pid_s * MN + off, acc, mask=om)
++        tl.debug_barrier()
++        old = tl.atomic_add(c_ptr + pid_n, 1, sem="acq_rel", scope="gpu")
++        if old == S - 1:
++            tot = tl.zeros((BM, BN), dtype=tl.float32)
++            for s in range(0, S):
++                tot += tl.load(p_ptr + s * MN + off, mask=om, other=0.0, cache_modifier=".cg")
++            if HAS_BIAS:
++                tot += tl.load(b_ptr + rn, mask=rn < N, other=0.0).to(tl.float32)[None, :]
++            tl.store(o_ptr + off, tot.to(tl.bfloat16), mask=om)
++            tl.atomic_xchg(c_ptr + pid_n, 0, sem="relaxed", scope="gpu")
++    else:
++        if HAS_BIAS:
++            acc += tl.load(b_ptr + rn, mask=rn < N, other=0.0).to(tl.float32)[None, :]
++        tl.store(o_ptr + off, acc.to(tl.bfloat16), mask=om)
++
++
++_CNT: dict = {}
++
++
++def _counters(dev, n):
++    """per (device, stream) ticket counters, zero between calls (each call's last programs re-arm them)."""
++    key = (dev.index, torch.cuda.current_stream(dev).cuda_stream)
++    c = _CNT.get(key)
++    if c is None or c.numel() < n:
++        c = torch.zeros(max(n, 4096), dtype=torch.int32, device=dev)
++        _CNT[key] = c
++    return c
++
++
++def bm_of(M):
++    return 16 if M <= 16 else 32 if M <= 32 else 64 if M <= 64 else 128
++
++
++def gemvx(x2, w, s, bias, cfg):
++    """cfg = (BN, BK, S, warps, stages); x2 [M, K] bf16 contiguous, M <= 128."""
++    M, K = x2.shape
++    N = w.shape[0]
++    BN, BK, S, nw, ns = cfg
++    BM = bm_of(M)
++    kit = triton.cdiv(K, BK)
++    S = max(1, min(S, kit))
++    KS = triton.cdiv(kit, S) * BK
++    S = triton.cdiv(K, KS)
++    out = torch.empty((M, N), dtype=torch.bfloat16, device=x2.device)
++    nt = triton.cdiv(N, BN)
++    if S == 1:
++        _gemvx_kernel[(nt, 1)](x2, w, s, out, out, out, bias if bias is not None else out, M, N, K, KS, 1,
++                               x2.stride(0), w.stride(0), s.stride(0), BM=BM, BN=BN, BK=BK, SPLIT=False,
++                               HAS_BIAS=bias is not None, num_warps=nw, num_stages=ns)
++        return out
++    part = torch.empty((S, M, N), dtype=torch.float32, device=x2.device)
++    cnt = _counters(x2.device, nt)
++    _gemvx_kernel[(nt, S)](x2, w, s, out, part, cnt, bias if bias is not None else out, M, N, K, KS, S,
++                           x2.stride(0), w.stride(0), s.stride(0), BM=BM, BN=BN, BK=BK, SPLIT=True,
++                           HAS_BIAS=bias is not None, num_warps=nw, num_stages=ns)
++    return out
++
++
++def _d3_table():
++    import json
++    p = os.environ.get("DS41_DENSE3_TABLE", "/opt/recipe/kernels/sm120_dense3_table.json")
++    try:
++        return {tuple(int(v) for v in key.split(",")): tuple(c[:5]) for key, c in json.load(open(p)).items()}
++    except Exception:
++        return {}
++
++
++_D3_TABLE = _d3_table()
++_gemv_d2 = gemv
++
++
++def gemv(x2, w, s, bias=None):
++    M, K = x2.shape
++    if bias is None and 0 < M <= 128:
++        cfg = _D3_TABLE.get((int(w.shape[0]), int(K), bm_of(M)))
++        if cfg is not None:
++            return gemvx(x2, w, s, None, cfg)
++    return _gemv_d2(x2, w, s, bias)

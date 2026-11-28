@@ -1,0 +1,8 @@
+deepseek-v4.1-flash GSM8K first 200: 196/200 = 98.0%  (truncated 0, errors 0, 84s)
+deepseek-v4.1-flash HumanEval 164: 159/164 = 97.0%  (truncated 0, errors 0, 58s)
+deepseek-v4.1-flash GSM8K first 200: 196/200 = 98.0%  (truncated 1, errors 0, 89s)
+deepseek-v4.1-flash HumanEval 164: 159/164 = 97.0%  (truncated 0, errors 0, 57s)
+1 gsm8k wrong [73, 93, 100, 119] truncated []
+1 humaneval wrong [32, 103, 132, 140, 145] truncated []
+2 gsm8k wrong [64, 93, 100, 119] truncated [64]
+2 humaneval wrong [83, 103, 132, 140, 145] truncated []

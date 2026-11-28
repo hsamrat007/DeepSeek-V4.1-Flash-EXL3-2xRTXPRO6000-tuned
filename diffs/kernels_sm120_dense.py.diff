@@ -1,0 +1,17 @@
+--- a/recipe/kernels/sm120_dense.py
++++ b/recipe/kernels/sm120_dense.py
+@@ -123,11 +123,14 @@
+ 
+ 
+ MBLOCK = int(os.environ.get("DS41_DENSE_MBLOCK", "32"))
++SPLIT_ROWS = int(os.environ.get("DS41_DENSE_SPLIT_ROWS", "0") or 0)   # calls above this many rows run as row chunks
+ TWO_M = os.environ.get("DS41_DENSE_TWO_M", "0") == "1"   # measured no gain at 48 rows (2026-09-29)   # rows > MBLOCK: 32-row blocks as grid z (weight tile re-read from L2)
+ 
+ 
+ def gemv(x2, w, s, bias=None):
+     M, K = x2.shape; N = w.shape[0]
++    if SPLIT_ROWS and M > SPLIT_ROWS:   # 2026-11-28: >64-row decode calls as 64-row GEMVs (one tuned path, no smem blow-up)
++        return torch.cat([gemv(x2[r:r + SPLIT_ROWS], w, s, bias) for r in range(0, M, SPLIT_ROWS)])
+     BM = 16 if M <= 16 else 32 if M <= 32 else (MBLOCK if MBLOCK in (16, 32) else 64)
+     nmb = triton.cdiv(M, BM)
+     BN, BK, S, nw, ns = _cfg(min(M, BM), N, K, _nsm(x2.device))

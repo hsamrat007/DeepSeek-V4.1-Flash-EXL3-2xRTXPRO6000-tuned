@@ -1,0 +1,162 @@
+--- a/recipe/cpuexp/cpuexp_rt.cpp
++++ b/recipe/cpuexp/cpuexp_rt.cpp
+@@ -1077,8 +1077,15 @@
+ // U units split contiguously over P threads. Unit = one k-tile of a group (whole = 0) or a whole group (whole = 1).
+ struct USplit {
+     int U = 0, P = 1, KT = 1, whole = 0, ngrp = 0, MP = 1, unit = 8;   // KT = units per group; unit = k-tiles per unit
+-    int start(int t) const { return (int)((int64_t)U * t / P); }
++    int wb = 0;                      // 2026-11-28: 1 = cost-weighted boundaries bnd[] (weigh()), 0 = equal unit counts
++    int bnd[MAXT + 1];
++    int start(int t) const { return wb ? bnd[t] : (int)((int64_t)U * t / P); }
+     int owner(int u) const {
++        if (wb) {   // largest t with bnd[t] <= u (threads with empty ranges are skipped)
++            int lo = 0, hi = P - 1;
++            while (lo < hi) { const int mid = (lo + hi + 1) >> 1; if (bnd[mid] <= u) lo = mid; else hi = mid - 1; }
++            return lo;
++        }
+         int t = (int)((int64_t)u * P / U);
+         if (t >= P) t = P - 1;
+         while (t + 1 < P && start(t + 1) <= u) ++t;
+@@ -1101,7 +1108,7 @@
+     }
+     // the split for ngrp groups of KT k-tiles over at most P threads such that R * MP <= rks (partial slabs)
+     void plan(int ngrp_, int KT_, int P_, int R, int rks) {
+-        ngrp = ngrp_; KT = KT_; whole = 0;
++        ngrp = ngrp_; KT = KT_; whole = 0; wb = 0;
+         const int Ut = ngrp * KT;
+         auto mp_of = [&](int p) { const int upt = std::max(1, Ut / p); return std::min(p, (KT + upt - 1) / upt + 1); };
+         int p = std::max(1, std::min(P_, Ut));
+@@ -1112,8 +1119,71 @@
+         if (t_w <= t_k) { whole = 1; U = ngrp; P = Pw; MP = 1; return; }
+         U = Ut; P = p; MP = mp_of(p);
+     }
++    // 2026-11-28 (cfg.reserved[2] = a100 > 0): keep each thread's units contiguous, but place the boundaries so every thread
++    // gets the same summed unit COST instead of the same unit count. Unit cost = a100 + 100 * NP * m_e, m_e = rows of the unit's
++    // expert, NP = activation passes: a multi-row expert costs more per weight byte than a one-row expert, and with equal-byte
++    // splits the threads holding the busy experts set the phase time (serving profile: ph1 skew 430-580 us of 600-790 us).
++    // Whole-group mode: any boundaries are valid (one partial per group). k-split mode: kept only if no thread range is empty and
++    // the partial count per group fits (MP <= 64, R * MP <= rks); otherwise the equal split stays. Same math per (group, k range)
++    // piece, so whole-group results are bit-identical to the equal split; k-split partial sums may group differently.
++    void weigh(const int* row0, int ng1, int NPp, int64_t a100, int R, int rks) {
++        wb = 0;
++        if (P <= 1 || U <= 1 || a100 <= 0) return;
++        const int n = whole ? 1 : KT;   // units per group
++        auto cg = [&](int g) -> int64_t { const int e = g / (2 * ng1); return a100 + 100LL * NPp * (row0[e + 1] - row0[e]); };
++        int64_t total = 0;
++        for (int g = 0; g < ngrp; ++g) total += cg(g) * n;
++        if (total <= 0) return;
++        // bnd[t] = first unit whose cost midpoint reaches t/P of the total: (2 * prefix(u) + c_u) * P >= 2 * total * t.
++        // Walk the groups once (all units of a group cost the same), O(ngrp + P).
++        int nb[MAXT + 1];
++        nb[0] = 0;
++        int g = 0; int64_t A = 0;   // A = 2 x cost before group g
++        for (int t = 1; t < P; ++t) {
++            const int64_t tgt = 2 * total * t;
++            int64_t c = 0;
++            while (g < ngrp) {
++                c = cg(g);
++                if ((A + 2 * c * (n - 1) + c) * P < tgt) { A += 2 * c * n; ++g; continue; }
++                break;
++            }
++            if (g >= ngrp) { nb[t] = U; continue; }
++            const int64_t num = tgt - (int64_t)P * (A + c), den = 2 * c * P;
++            const int64_t j = num <= 0 ? 0 : (num + den - 1) / den;
++            nb[t] = g * n + (int)std::min<int64_t>(j, n - 1);
++        }
++        nb[P] = U;
++        for (int t = 1; t <= P; ++t) if (nb[t] < nb[t - 1]) nb[t] = nb[t - 1];
++        if (!whole) {
++            for (int i = 0; i < P; ++i) if (nb[i] >= nb[i + 1]) return;
++            auto own = [&](int u) { int lo = 0, hi = P - 1; while (lo < hi) { const int mid = (lo + hi + 1) >> 1; if (nb[mid] <= u) lo = mid; else hi = mid - 1; } return lo; };
++            int mp = 1;
++            for (int q = 0; q < ngrp; ++q) mp = std::max(mp, own(q * KT + KT - 1) - own(q * KT) + 1);
++            if (mp > 64 || (int64_t)R * mp > rks) return;
++            MP = mp;
++        }
++        for (int i = 0; i <= P; ++i) bnd[i] = nb[i];
++        wb = 1;
++    }
+ };
+ 
++// 2026-11-28 (cfg.reserved[3] > 0): the result rows cross PCIe to the GPU's combine kernel, which waits on them at high
++// concurrency: fp16 halves the bytes (the routed output is rounded to bf16 after the combine anyway). Clamped to +-65504 so an
++// outlier can never become inf. The combine kernel reads the format from hdr.res_sel bit 1.
++static inline void store_row128(float* out, int half, size_t off, const float* src) {
++    if (!half) {
++        float* dst = out + off;
++        for (int i = 0; i < 8; ++i) _mm512_storeu_ps(dst + 16 * i, _mm512_load_ps(src + 16 * i));
++        return;
++    }
++    uint16_t* dst = (uint16_t*)out + off;
++    const __m512 hi = _mm512_set1_ps(65504.f), lo = _mm512_set1_ps(-65504.f);
++    for (int i = 0; i < 8; ++i) {
++        const __m512 v = _mm512_min_ps(_mm512_max_ps(_mm512_load_ps(src + 16 * i), lo), hi);
++        _mm256_storeu_si256((__m256i*)(dst + 16 * i), _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
++    }
++}
++
+ struct JobV2 {
+     const Expert* const* ex; int n_exp;
+     const int* row0; const int* row_e; const int* tok; const float* w; const uint16_t* x;
+@@ -1129,6 +1199,7 @@
+     uint64_t t_ph[4];                // leader's view: end of phase 0, 1, 2, 3(+4)
+     uint64_t* arr1;                  // profiling: per-thread end of phase 1 (nullptr = off)
+     int ntt;                         // touched tokens, compact
++    int half = 0;                    // 2026-11-28: 1 = result rows as fp16 (cfg.reserved[3]; hdr.res_sel bit 1)
+     int tt[CE_MAX_T];
+     int tslot[CE_MAX_T];
+ };
+@@ -1218,8 +1289,7 @@
+         }
+     }
+     for (int c = 0; c < J.ntt; ++c) {
+-        float* dst = J.out + (size_t)J.tt[c] * H + b * 128;
+-        for (int i = 0; i < 8; ++i) _mm512_storeu_ps(dst + 16 * i, _mm512_load_ps(acc[c] + 16 * i));
++        store_row128(J.out, J.half, (size_t)J.tt[c] * H + b * 128, acc[c]);
+     }
+ }
+ 
+@@ -1369,8 +1439,7 @@
+                 for (int j = 0; j < 8; ++j) _mm512_store_ps(a + 16 * j, _mm512_fmadd_ps(_mm512_load_ps(yv + 16 * j), wv, _mm512_load_ps(a + 16 * j)));
+             }
+             for (int c = 0; c < J.ntt; ++c) {
+-                float* dst = J.out + (size_t)J.tt[c] * H + b * 128;
+-                for (int i = 0; i < 8; ++i) _mm512_storeu_ps(dst + 16 * i, _mm512_load_ps(acc[c] + 16 * i));
++                store_row128(J.out, J.half, (size_t)J.tt[c] * H + b * 128, acc[c]);
+             }
+         });
+     }
+@@ -1745,6 +1814,7 @@
+             JobV2 J;
+             J.ex = p.ex; J.n_exp = p.n_exp; J.row0 = p.row0; J.row_e = p.row_e; J.tok = p.tok; J.w = p.w; J.x = m_x;
+             J.out = res[sel]; J.T = p.T; J.limit = p.limit; J.NP = NP; J.H = cfg.H; J.I = cfg.I; J.R = p.R;
++            J.half = cfg.reserved[3] > 0 ? 1 : 0;   // fp16 result rows (res_sel bit 1)
+             J.sp_gu = E.sp_gu; J.q_gu = E.q_gu; J.qsb_gu = E.qsb_gu; J.y_gu = E.y_gu;
+             J.sp_d = E.sp_d; J.q_d = E.q_d; J.xsb_d = E.xsb_d; J.y_d = E.y_d;
+             const int Pn = E.pool.n, NBI = cfg.I / 128, NBH = cfg.H / 128;
+@@ -1752,6 +1822,7 @@
+             J.g1 = std::max(1, std::min(NBI, cfg.g1));
+             J.ng1 = (NBI + J.g1 - 1) / J.g1;
+             J.s1.plan(p.n_exp * 2 * J.ng1, cfg.H / 128, Pn, p.R, E.rks);  // units = k-blocks; MP * R <= rks (NP <= allocated passes)
++            if (cfg.reserved[2] > 0) J.s1.weigh(p.row0, J.ng1, NP, cfg.reserved[2], p.R, E.rks);   // cost-weighted split
+             J.g3 = (cfg.g3 > 0 && E.y_d) ? std::min(NBH, cfg.g3) : 0;
+             J.ng3 = J.g3 ? (NBH + J.g3 - 1) / J.g3 : 0;
+             if (J.g3) J.s3.plan(p.n_exp * J.ng3, cfg.I / 128, Pn, p.R, E.rks);
+@@ -1926,7 +1997,7 @@
+             const uint64_t dt = execute(main, *plan, 0, &dbg_stall, &xi);
+             exp = OWN_POOL;
+             if (owner.compare_exchange_strong(exp, OWN_FREE, std::memory_order_acq_rel)) {
+-                hdr->res_sel = 0; hdr->status = (uint32_t)st;
++                hdr->res_sel = (cfg.sched >= 2 && cfg.reserved[3] > 0) ? 2u : 0u; hdr->status = (uint32_t)st;   // bit 1 = fp16 rows
+                 release_done(s);
+                 const uint64_t t_done = now_ns();
+                 st_add(S_JOBS, 1); st_add(S_ROWS, plan->R); st_add(S_EXPERTS, plan->n_exp); st_add(S_BUSY_NS, dt); st_max(S_MAX_NS, dt);
+@@ -1966,7 +2037,7 @@
+         if (st != CE_ST_OK) plan->R = 0;
+         if (!ensure_rescue_engine()) { st = CE_ST_SHUTDOWN; plan->R = 0; }
+         const uint64_t dt = execute(rescue, *plan, 1, nullptr);
+-        hdr->res_sel = 1; hdr->status = (uint32_t)st;
++        hdr->res_sel = (cfg.sched >= 2 && cfg.reserved[3] > 0) ? 3u : 1u; hdr->status = (uint32_t)st;   // bit 1 = fp16 rows
+         release_done(s);
+         const uint64_t n = stats[S_RESCUES].fetch_add(1, std::memory_order_relaxed);
+         if (n < 16 || (n & 1023) == 0)

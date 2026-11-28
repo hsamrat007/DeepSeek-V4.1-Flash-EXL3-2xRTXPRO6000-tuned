@@ -1,0 +1,14 @@
+--- fixed-prompt bench
+decode 1 stream: 2K 201.2 | 46K median 209.7 tok/s (196.0 206.4 200.3 196.0 202.4 193.3 216.9 232.1 220.7 222.3) | decode 4 streams 46K median 499.5 agg (499.5 499.2 510.8) | fresh prefill 1673:3847 39962:14484 40266:14739 tok/s
+--- bench-sbs 46000:1
+  deepseek-v4.1-flash ctx=46000 conc=1: prompt_tok=50454 | prefill    16663 tok/s agg (  16663/stream, TTFT   3.0s) | decode  145.3 tok/s agg (145.3/stream)
+--- bench-sbs 46000:4
+  deepseek-v4.1-flash ctx=46000 conc=4: prompt_tok=50208 | prefill    31856 tok/s agg (   7964/stream, TTFT  11.3s) | decode  429.8 tok/s agg (107.4/stream)
+--- hit turns
+hit c=1: base 34000 + new 6000, dec 300: TTFT median 0.65s (max 0.70) | decode/stream 274.4 tok/s | agg decode 275.2 tok/s | step 15.5 ms @ 4.43 tok/step  (n=6)
+hit c=4: base 34000 + new 6000, dec 300: TTFT median 1.75s (max 2.14) | decode/stream 135.6 tok/s | agg decode 511.2 tok/s | step 24.5 ms @ 3.18 tok/step  (n=24)
+--- fan-out
+  WALL    57.7s | completed 60/60 | errors 0
+  PREFIX CACHE this run: 74.1%  (1,946,112 hits / 2,626,931 queries)
+[ds41-live-sd] draft length by batch 1..8: [7, 7, 7, 7, 5, 5, 5, 5] (file: 'reset')
+[ds41-live-sd] long-context table (avg context 39962 tokens, 1 running): [7, 5, 5, 3, 3, 3, 3, 3]

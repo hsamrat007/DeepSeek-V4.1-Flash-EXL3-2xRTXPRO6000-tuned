@@ -1,0 +1,60 @@
+--- a/recipe/cpuexp/cpuexp_gpu.cu
++++ b/recipe/cpuexp/cpuexp_gpu.cu
+@@ -176,9 +176,20 @@
+     __shared__ uint32_t s_sel;
+     if (threadIdx.x == 0) s_sel = ld_relaxed_sys(&((const CeHdr*)(mb + L.hdr))->res_sel);
+     __syncthreads();
+-    const float* src = (const float*)(mb + (s_sel ? L.res1 : L.res0)) + (size_t)t * a.H;
+     float* out = (float*)a.out + (size_t)t * a.H;
+     const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
++    if (s_sel & 2u) {   // 2026-11-28: fp16 result rows (half the PCIe bytes)
++        const __half* srch = (const __half*)(mb + ((s_sel & 1u) ? L.res1 : L.res0)) + (size_t)t * a.H;
++        if (i + 3 < a.H) {
++            const uint2 u = __ldcv((const uint2*)(srch + i));
++            const float2 f0 = __half22float2(*(const __half2*)&u.x), f1 = __half22float2(*(const __half2*)&u.y);
++            atomicAdd(out + i + 0, f0.x); atomicAdd(out + i + 1, f0.y); atomicAdd(out + i + 2, f1.x); atomicAdd(out + i + 3, f1.y);
++        } else {
++            for (int k = i; k < a.H; ++k) atomicAdd(out + k, __half2float(__ldcv((const __half*)srch + k)));
++        }
++        return;
++    }
++    const float* src = (const float*)(mb + ((s_sel & 1u) ? L.res1 : L.res0)) + (size_t)t * a.H;
+     if (i + 3 < a.H) {
+         const float4 v = __ldcv((const float4*)(src + i));   // volatile: never a stale L2 line of host memory
+         atomicAdd(out + i + 0, v.x); atomicAdd(out + i + 1, v.y); atomicAdd(out + i + 2, v.z); atomicAdd(out + i + 3, v.w);
+@@ -213,7 +224,9 @@
+     }
+     __syncthreads();
+     if (*(volatile int*)&scr[SCR_NCOLD] != 0) {
+-        const float* res = (const float*)(mb + (s_sel ? L.res1 : L.res0));
++        const float* res = (const float*)(mb + ((s_sel & 1u) ? L.res1 : L.res0));
++        const __half* resh = (const __half*)res;   // fp16 rows when res_sel bit 1
++        const bool h16 = (s_sel & 2u) != 0;
+         float* out = (float*)a.out;
+         const int H4 = a.H >> 2, nv = a.T * H4;
+         const int stride = gridDim.x * blockDim.x;
+@@ -223,14 +236,22 @@
+             const int t = v / H4;
+             if (!mask[t]) continue;
+             const int i = (v - t * H4) * 4;
+-            const float4 x = __ldcv((const float4*)(res + (size_t)t * a.H + i));
++            float4 x;
++            if (h16) {
++                const uint2 u = __ldcv((const uint2*)(resh + (size_t)t * a.H + i));
++                const float2 f0 = __half22float2(*(const __half2*)&u.x), f1 = __half22float2(*(const __half2*)&u.y);
++                x = make_float4(f0.x, f0.y, f1.x, f1.y);
++            } else {
++                x = __ldcv((const float4*)(res + (size_t)t * a.H + i));
++            }
+             float* o = out + (size_t)t * a.H + i;
+             atomicAdd(o + 0, x.x); atomicAdd(o + 1, x.y); atomicAdd(o + 2, x.z); atomicAdd(o + 3, x.w);
+         }
+         if ((a.H & 3) && threadIdx.x < 4 && blockIdx.x == 0) {   // H not a multiple of 4 (never for DS4.1): scalar tail
+             for (int t = 0; t < a.T; ++t)
+                 if (mask[t])
+-                    for (int k = H4 * 4 + threadIdx.x; k < a.H; k += 4) atomicAdd(out + (size_t)t * a.H + k, __ldcv(res + (size_t)t * a.H + k));
++                    for (int k = H4 * 4 + threadIdx.x; k < a.H; k += 4)
++                        atomicAdd(out + (size_t)t * a.H + k, h16 ? __half2float(__ldcv(resh + (size_t)t * a.H + k)) : __ldcv(res + (size_t)t * a.H + k));
+         }
+     }
+     __syncthreads();

@@ -1,0 +1,223 @@
+--- a/recipe/patches/vllm/sitecustomize.py
++++ b/recipe/patches/vllm/sitecustomize.py
+@@ -536,6 +536,7 @@
+         from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod as _UE10, ParallelLMHead as _PH10
+         _ue10_apply = _UE10.apply
+         _lm10 = {}
++        _LMG10 = int(_os10.environ.get("DS41_LMHEAD_GEMV_MAX", "32") or 32)   # 2026-11-28: rows per lm_head GEMV call
+ 
+         def _ds41_lm_apply(self, layer, x, bias=None):
+             if not isinstance(layer, _PH10) or x.dim() < 1:
+@@ -549,7 +550,7 @@
+                 p.data = _t10.empty(0, dtype=p.data.dtype, device=p.data.device)
+                 _t10.cuda.empty_cache()
+                 print(f"[sitecustomize] DS41_FP8_LMHEAD: lm_head {ent[2]} -> fp8 e4m3 + e8m0/32", file=sys.stderr)
+-            return _td10.linear(x, ent[0], ent[1], bias, gemv_max=32, chunk_max=256)
++            return _td10.linear(x, ent[0], ent[1], bias, gemv_max=_LMG10, chunk_max=256)
+         _UE10.apply = _ds41_lm_apply
+         # nightly (2026-09-30): the first lm_head call can come inside CUDA-graph capture (no eager profile run when
+         # --kv-cache-memory is set) -> graphs would bake the bf16 path, then the first eager call frees that weight. Convert
+@@ -785,6 +786,7 @@
+     if _os19.environ.get("DS41_OPROJ_DIAG", "1") == "1" or _os19.environ.get("DS41_WOA_FP8", "0") == "1":
+         import importlib as _il19
+         _done19 = [False]; _td19 = [None]
++        _WOA_GEMV_MAX19 = int(_os19.environ.get("DS41_WOA_GEMV_MAX", "64") or 64)   # rows above 64 in 64-row chunks
+         def _td2():
+             if _td19[0] is None:
+                 import importlib.util as _iu19
+@@ -821,6 +823,9 @@
+                 td = _td2(); rows = x.shape[0]
+                 if rows <= 64:
+                     z = td.gemv_grouped(x if x.stride(-1) == 1 else x.contiguous(), q, wo_a._ds41_s, n_groups)
++                elif rows <= _WOA_GEMV_MAX19:   # 2026-11-28: 64-row chunks through the grouped GEMV, never a per-call dequant
++                    xc = x if x.stride(-1) == 1 else x.contiguous()
++                    z = _t19.cat([td.gemv_grouped(xc[r:r + 64], q, wo_a._ds41_s, n_groups) for r in range(0, rows, 64)])
+                 else:
+                     wb = td.dequant(q, wo_a._ds41_s).view(n_groups, o_lora_rank, -1)
+                     z3 = _t19.empty((rows, n_groups, o_lora_rank), device=x.device, dtype=_t19.bfloat16)
+@@ -2398,3 +2403,185 @@
+         _i154()
+ except Exception as _e154:
+     print(f"[n154] not installed: {_e154!r}", flush=True)
++
++# ===== DS41_DYNSD_GRAPHS=1 (2026-11-28): decode CUDA graphs for dynamic speculative decoding =====
++# With speculative_config.num_speculative_tokens_per_batch_size the target graph manager captures every capture size once per
++# draft-length tier (decode query length q = k + 1). Two problems with the stock bookkeeping:
++#   1. lookup gaps: _candidates groups descriptors by token count across tiers, and dispatch only looks at the group of the
++#      next captured token count. When that group only holds another tier's graph (e.g. 9 requests x q=4 = 36 tokens, where
++#      only the q=6 tier captured 36), the step silently runs eager.
++#   2. dead graphs: a tier captures graphs for request counts its batch-size range never reaches (q=6 graphs up to 66 tokens
++#      when k=5 is only used for 1-2 requests), costing capture time and graph memory, and sometimes running >64-row paths.
++# This hook keeps, per tier, the graphs up to the smallest one covering the tier's largest batch, and rebuilds the lookup per
++# tier so every token count maps to the smallest compatible graph of each tier. Replayed graphs are unchanged (exact).
++try:
++    import os as _oDS, sys as _sDS
++    if _oDS.environ.get("DS41_DYNSD_GRAPHS", "0") == "1":
++        from vllm.v1.worker.gpu import cudagraph_utils as _cguDS
++        from vllm.config.compilation import CUDAGraphMode as _CGMDS
++        _MgrDS = _cguDS.CudaGraphManager
++        _initDS = _MgrDS._init_candidates
++
++        def _ds41_dynsd_init_candidates(self):
++            _initDS(self)
++            try:
++                vc = self.vllm_config
++                sc = vc.speculative_config
++                if not (sc is not None and sc.uses_dynamic_speculative_decoding()
++                        and self.decode_query_len > vc.num_speculative_tokens):
++                    return   # not the target manager of a dynamic-SD run (the drafter has one fixed query length)
++                extra = self.decode_query_len - vc.num_speculative_tokens
++                dense = _cguDS.build_dynamic_sd_schedule_lookup(
++                    sc.num_speculative_tokens_per_batch_size, vllm_max_batch_size=self.max_num_reqs,
++                    vllm_num_speculative_tokens=vc.num_speculative_tokens)
++                maxb = {}
++                for b in range(1, len(dense)):
++                    q = dense[b] + extra
++                    maxb[q] = max(maxb.get(q, 0), b)
++                _live = int(_oDS.environ.get("DS41_LIVE_SD_UPTO", "0") or 0)   # every tier keeps graphs up to this batch
++                if _live > 0:
++                    for q in list(maxb):
++                        maxb[q] = max(maxb[q], min(_live, self.max_num_reqs))
++                n_before = sum(len(v) for v in self._capture_descs.values())
++                pruned = {}
++                for mode in list(self._capture_descs):
++                    descs = self._capture_descs[mode]
++                    cover = {}   # (q, ubatches) -> smallest num_reqs >= maxb[q]
++                    for d in descs:
++                        q = d.uniform_token_count
++                        if q is None or d.num_reqs is None or q not in maxb:
++                            continue
++                        if d.num_reqs >= maxb[q]:
++                            k = (q, d.num_ubatches)
++                            cover[k] = min(cover.get(k, 1 << 30), d.num_reqs)
++
++                    def keep(d):
++                        q = d.uniform_token_count
++                        if q is None or d.num_reqs is None:
++                            return True
++                        if q not in maxb:
++                            return False      # a tier the schedule never selects
++                        return d.num_reqs <= cover.get((q, d.num_ubatches), 1 << 30)
++                    pruned[mode] = [d for d in descs if keep(d)]
++                n_after = sum(len(v) for v in pruned.values())
++                # rebuild the lookup per (mode, tier, ubatches)
++                new = {}
++                for mode in (_CGMDS.FULL, _CGMDS.PIECEWISE):
++                    descs = pruned.get(mode, [])
++                    for lora in self.lora_capture_cases:
++                        groups = {}
++                        for d in sorted((d for d in descs if d.num_active_loras == lora), key=lambda d: d.num_tokens):
++                            groups.setdefault((d.uniform_token_count, d.num_ubatches), []).append(d)
++                        for ds in groups.values():
++                            start = 0
++                            for d in ds:
++                                for t in range(start, d.num_tokens + 1):
++                                    new.setdefault((t, lora), []).append(d)
++                                start = d.num_tokens + 1
++                # every descriptor the lookup can return must be captured, and vice versa
++                assert {id(d) for v in new.values() for d in v} <= {id(d) for v in pruned.values() for d in v}
++                self._capture_descs = pruned      # both assigned together: a failure above keeps the stock state
++                self._candidates = new
++                tiers = sorted({(d.uniform_token_count, d.num_tokens) for v in self._capture_descs.values() for d in v
++                                if d.uniform_token_count is not None})
++                print(f"[sitecustomize] DS41_DYNSD_GRAPHS: tiers q->max batch {dict(sorted(maxb.items()))}; target decode graphs "
++                      f"{n_before} -> {n_after}: {tiers}", file=_sDS.stderr, flush=True)
++            except Exception as _e:
++                print(f"[sitecustomize] DS41_DYNSD_GRAPHS error (stock lookup kept): {_e!r}", file=_sDS.stderr, flush=True)
++
++        _MgrDS._init_candidates = _ds41_dynsd_init_candidates
++        print("[sitecustomize] DS41_DYNSD_GRAPHS: per-tier decode graph lookup", file=_sDS.stderr)
++except Exception as _eDS:
++    print(f"[sitecustomize] DS41_DYNSD_GRAPHS hook failed: {_eDS!r}", file=__import__("sys").stderr)
++
++# ===== DS41_LIVE_SD_FILE (2026-11-28): retune the draft length per batch size without a restart =====
++# The scheduler (EngineCore process) picks each step's draft length from dynamic_sd_lookup[batch size]. With this set, every 64
++# schedule() calls it checks the file's mtime; the file holds "batch:k,..." entries (batch <= DS41_LIVE_SD_UPTO, k one of the
++# boot schedule's tiers, whose decode graphs DS41_DYNSD_GRAPHS / DS41_DSPARK_TIERS keep up to that batch). "reset" or an empty
++# file restores the boot schedule. Changes are logged with the prefix [ds41-live-sd].
++try:
++    import os as _oLS, sys as _sLS
++    _LS_PATH = _oLS.environ.get("DS41_LIVE_SD_FILE", "")
++    if _LS_PATH:
++        from vllm.v1.core.sched import scheduler as _schLS
++        _LS_ORIG = _schLS.Scheduler.schedule
++        _LS_UPTO = int(_oLS.environ.get("DS41_LIVE_SD_UPTO", "0") or 0)
++        _LS_ST = {"n": 0, "mtime": None}
++        # DS41_SD_LONG_CTX=<tokens> + DS41_SD_LONG_TABLE="batch:k,...": while the running requests average more than <tokens>
++        # of context, those batch sizes use the long table (longer drafts cost more attention / indexer work per token at long
++        # context: four 46K streams lost 9% with k=7 where short prompts gained 9-13%); otherwise the short table (the boot
++        # schedule plus any live file override). Switched in place only when the state changes.
++        _LS_LONG = int(_oLS.environ.get("DS41_SD_LONG_CTX", "0") or 0)
++        _LS_LONG_TAB = {}
++        for _p in _oLS.environ.get("DS41_SD_LONG_TABLE", "").replace(";", ",").split(","):
++            if ":" in _p:
++                _b, _k = (int(v) for v in _p.split(":"))
++                _LS_LONG_TAB[_b] = _k
++
++        def _ds41_sd_ctx_switch(self, lk):
++            run = self.running
++            if not run:
++                return
++            avg = sum(r.num_tokens for r in run) / len(run)
++            want = avg > _LS_LONG
++            if want == self.__dict__.get("_ds41_long", False):
++                return
++            short = self.__dict__.setdefault("_ds41_sd_short", list(lk))
++            if want:
++                tiers = set(v for v in short[1:] if v > 0)
++                new = list(short)
++                for b, kk in _LS_LONG_TAB.items():
++                    if 1 <= b < len(new) and kk in tiers:
++                        new[b] = kk
++                lk[:] = new
++            else:
++                lk[:] = short
++            self._ds41_long = want
++            self._ds41_long_switches = self.__dict__.get("_ds41_long_switches", 0) + 1
++            if self._ds41_long_switches <= 20 or self._ds41_long_switches % 500 == 0:
++                print(f"[ds41-live-sd] {'long' if want else 'short'}-context table (avg context {avg:.0f} tokens, "
++                      f"{len(run)} running): {lk[1:9]}", file=_sLS.stderr, flush=True)
++
++        def _ds41_live_sd_schedule(self, *a, **k):
++            lk = getattr(self, "dynamic_sd_lookup", None)
++            if lk is not None and "_ds41_sd_base" not in self.__dict__:   # the boot schedule, before any switch
++                self._ds41_sd_base = list(lk)
++                self._ds41_sd_short = list(lk)
++            if lk is not None and _LS_LONG > 0:
++                try:
++                    _ds41_sd_ctx_switch(self, lk)
++                except Exception as _e:
++                    print(f"[ds41-live-sd] context switch error: {_e!r}", file=_sLS.stderr, flush=True)
++            if lk is not None:
++                _LS_ST["n"] += 1
++                if _LS_ST["n"] % 64 == 1:
++                    try:
++                        m = _oLS.stat(_LS_PATH).st_mtime
++                    except OSError:
++                        m = None
++                    if m is not None and m != _LS_ST["mtime"]:
++                        _LS_ST["mtime"] = m
++                        try:
++                            base = self.__dict__.setdefault("_ds41_sd_base", list(lk))
++                            tiers = set(v for v in base[1:] if v > 0)
++                            new = list(base)
++                            txt = open(_LS_PATH).read().strip()
++                            if txt and txt != "reset":
++                                for part in txt.replace(";", ",").split(","):
++                                    if ":" in part:
++                                        b, kk = (int(v) for v in part.split(":"))
++                                        if 1 <= b < len(new) and b <= _LS_UPTO and kk in tiers:
++                                            new[b] = kk
++                            lk[:] = new
++                            self._ds41_sd_short = list(new)    # the context switch's short table
++                            self._ds41_long = False            # re-evaluated on the next step
++                            print(f"[ds41-live-sd] draft length by batch 1..{_LS_UPTO}: {new[1:_LS_UPTO + 1]} (file: {txt!r})",
++                                  file=_sLS.stderr, flush=True)
++                        except Exception as _e:
++                            print(f"[ds41-live-sd] bad override ignored: {_e!r}", file=_sLS.stderr, flush=True)
++            return _LS_ORIG(self, *a, **k)
++
++        _schLS.Scheduler.schedule = _ds41_live_sd_schedule
++        print(f"[sitecustomize] DS41_LIVE_SD_FILE: live draft-length override from {_LS_PATH} (batch <= {_LS_UPTO})", file=_sLS.stderr)
++except Exception as _eLS:
++    print(f"[sitecustomize] DS41_LIVE_SD_FILE hook failed: {_eLS!r}", file=__import__("sys").stderr)

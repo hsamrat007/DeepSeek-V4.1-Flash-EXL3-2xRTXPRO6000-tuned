@@ -1,0 +1,38 @@
+tag=k7 since=Sat 2026-11-28 14:39:26 UTC
+waited 796s, active=active
+=== pin log ===
+pinned pid 313080 (VLLM::EngineCor, 222 threads) to 7,15,23,31,39,47,55,63,71,79,87,95
+pinned pid 312436 (vllm, 263 threads) to 7,15,23,31,39,47,55,63,71,79,87,95
+=== boot key lines ===
+(Worker_TP0 pid=1255) INFO 11-28 14:50:23 [exl3.py:2104] EXL3 host cache: 960 VRAM slots (5.93 GiB) for host-RAM experts, rebalance every 16 steps
+(Worker_TP1 pid=1256) INFO 11-28 14:50:24 [exl3.py:2104] EXL3 host cache: 960 VRAM slots (5.93 GiB) for host-RAM experts, rebalance every 16 steps
+(Worker_TP1 pid=1256) INFO 11-28 14:51:32 [model_runner.py:424] Model loading took 80.37 GiB memory and 696.509868 seconds
+(Worker_TP0 pid=1255) INFO 11-28 14:51:32 [model_runner.py:424] Model loading took 80.37 GiB memory and 696.498948 seconds
+(EngineCore pid=603) INFO 11-28 14:51:58 [kv_cache_utils.py:1067] GPU KV cache size: 1,071,527 tokens, Maximum concurrency for 1,048,576 tokens per request: 1.02x
+(Worker_TP0 pid=1255) INFO 11-28 14:52:07 [exl3.py:2421] EXL3 CPU host experts ACTIVE for decode-sized calls (<= 128 tokens; side stream publish/wait/combine)
+(Worker_TP0 pid=1255) INFO 11-28 14:52:18 [exl3.py:2722] EXL3 CPU host experts ACTIVE for prefill (> 128 tokens: GEMM-path CPU kernel, decode-once for the VRAM experts)
+[warmup] done in 4s
+=== idle GPU mem ===
+0, 93591 MiB, 97887 MiB
+1, 93591 MiB, 97887 MiB
+levels=[1, 2, 3, 4, 8, 16, 32] max_tokens=512 repeats=2 ctx_reps=0
+conc agg_dec_tok/s per_stream wall_tok/s ttft_med_s prompt_tok gpu_util%
+   1         270.5      270.5      257.6       0.10         27        89
+   2         422.0      211.0      384.8       0.20         27        82
+   3         548.7      182.9      495.4       0.16         27        89
+   4         591.9      148.0      541.5       0.26         27        89
+   8         849.1      106.1      760.5       0.27         27        88
+  16        1193.6       74.6     1077.7       0.34         27        90
+  32        1445.1       45.2     1313.2       0.42         27        88
+=== peak GPU mem during sweep (MiB, gpu0 gpu1) ===
+93595 93595
+=== acceptance ===
+3.43 4.42 4.23 4.42 4.01 4.15 4.41 3.88 3.89 3.20 3.20 3.08 3.02 3.12 3.14 
+=== host cache + cpuexp ===
+(Worker_TP0 pid=1255) INFO 11-28 14:53:37 [exl3.py:2063] EXL3 host cache: 944/960 slots cached, 3200 moves; cold decode routes served from VRAM 77.4% (last 50 rebalances)
+(Worker_TP0 pid=1255) INFO 11-28 14:53:49 [exl3.py:2063] EXL3 host cache: 944/960 slots cached, 4000 moves; cold decode routes served from VRAM 77.1% (last 50 rebalances)
+(Worker_TP0 pid=1255) INFO 11-28 14:54:06 [exl3.py:2063] EXL3 host cache: 944/960 slots cached, 4800 moves; cold decode routes served from VRAM 83.0% (last 50 rebalances)
+[cpuexp r0] 128199 jobs (+126153, mean 155.6 us), rows 395178, rescues 0, errors 0, degraded 0
+[cpuexp r1] 128556 jobs (+126510, mean 154.0 us), rows 396604, rescues 0, errors 0, degraded 0
+(Worker_TP0 pid=1255) INFO 11-28 14:54:30 [exl3.py:2063] EXL3 host cache: 944/960 slots cached, 5600 moves; cold decode routes served from VRAM 81.5% (last 50 rebalances)
+DONE
