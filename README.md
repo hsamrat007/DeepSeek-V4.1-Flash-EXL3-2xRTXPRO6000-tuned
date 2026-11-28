@@ -79,6 +79,11 @@ How much each step added, and the A/B of the kernel changes, is in [results/RESU
 
 ## Install
 
+**Shortcut: the full pack.** [hsam007/DeepSeek-V4.1-Flash-EXL3-2xRTXPRO6000-tuned](https://huggingface.co/hsam007/DeepSeek-V4.1-Flash-EXL3-2xRTXPRO6000-tuned)
+on Hugging Face holds Diffbot's complete pack (weights copied unchanged from `df0e545f`, SHA-256 identical) with this overlay
+already applied to `recipe/`. Download it, build the image, kernels and CPU runtime, and serve with `config/tuned.env`; its
+model card has the commands. The steps below are for a Diffbot pack you already have.
+
 You need Diffbot's pack, its image and its kernels first, exactly as their README describes. This overlay changes nothing in
 the image.
 
